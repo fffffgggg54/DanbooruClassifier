@@ -1895,7 +1895,7 @@ def trainCycle(image_datasets, model):
                     need_ddp_sync = FLAGS['use_ddp'] and (i+1) % FLAGS['gradient_accumulation_iterations'] == 0
                     
                     # backward + optimize only if in training phase
-                    if phase == 'train' and (loss.isnan() == False):
+                    if phase == 'train':
                         if (FLAGS['use_scaler'] == True):   # cuda gpu case
                             with model.no_sync() if not need_ddp_sync else contextlib.nullcontext():
                                 scaler.scale(loss_for_backward).backward()
