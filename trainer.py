@@ -1362,7 +1362,7 @@ def modelSetup(classes):
             tag_embeddings,
             in_drop=0.3,
             embed_drop=0.3,
-            head_drop=0.3,
+            head_drop=(0, 0.5),
             use_query_noise=True,
             query_noise_strength=0.5,
             use_random_query=True,
@@ -1397,10 +1397,12 @@ def trainCycle(image_datasets, model):
     if FLAGS['use_tag_kfold']:
         mask = torch.rand(len(classes), generator = torch.Generator().manual_seed(42)) * FLAGS['n_folds']
         mask = (mask >= (FLAGS['current_fold'] - 1)) & (mask < FLAGS['current_fold'])
+        # [PyTorch] Boolean indexing on CUDA calls nonzero and waits for the result.
+        train_indices = (~mask).nonzero(as_tuple=True)[0].to(device)
         mask = mask.to(device)
         inv_mask = ~mask
-        print(sum(mask))
-        print((sum(inv_mask)))
+        print(len(classes) - train_indices.numel())
+        print(train_indices.numel())
     
     is_head_proc = not FLAGS['use_ddp'] or dist.get_rank() == 0
     
@@ -1724,11 +1726,9 @@ def trainCycle(image_datasets, model):
                                 if(firstLoop): print("got boundary update")
                                 
                                 # allreduce boundary during boundary optimizer updates
-                                if((i+1) % FLAGS['gradient_accumulation_iterations'] == 0):
-                                    torch.cuda.synchronize()
-                                    if FLAGS['use_ddp'] == True:
-                                        with torch.no_grad():
-                                            torch.distributed.all_reduce(boundaryCalculator.thresholdPerClass, op = torch.distributed.ReduceOp.AVG)
+                                if FLAGS['use_ddp'] and (i+1) % FLAGS['gradient_accumulation_iterations'] == 0:
+                                    with torch.no_grad():
+                                        torch.distributed.all_reduce(boundaryCalculator.thresholdPerClass, op = torch.distributed.ReduceOp.AVG)
                                 #offset = torch.Tensor([0.5]).to(device) if boundaryCalculator.needs_init else boundaryCalculator.thresholdPerClass.detach()
                             
                             # performance metric tracking
@@ -1778,7 +1778,7 @@ def trainCycle(image_datasets, model):
                         # loss weighing
                         if FLAGS['norm_weighted_loss']:
                             loss_weight = MLCSL.generate_loss_weights(outputs.detach(), tagBatch, dist_tracker)
-                        else: loss_weight = torch.ones(len(classes), device=device)
+                        else: loss_weight = 1
                         if(phase == 'train' and hasattr(criterion, 'update')):
                             criterion.update(outputs.detach(), tagsModified.to(device), update=(phase == "train"),
                                 step_opt=((i+1) % FLAGS['gradient_accumulation_iterations'] == 0))
@@ -1809,15 +1809,19 @@ def trainCycle(image_datasets, model):
                             # no class embedding head (regular loss calculation)
                             # class embedding head - no kfold no randQ, no kfold randQ, kfold no randQ, kfold randQ
                             if FLAGS['use_tag_kfold']:
+                                train_logits = outputs_all[:, train_indices]
+                                train_targets = tagsModified[:, train_indices]
+                                if FLAGS['norm_weighted_loss']:
+                                    loss_weight = loss_weight[train_indices]
+                                    if use_random_query:
+                                        loss_weight = F.pad(loss_weight, (0, num_random_query), value=1)
                                 if use_random_query:
-                                    loss_weight = torch.cat([loss_weight[inv_mask], torch.tensor([1] * num_random_query, device=device)])
+                                    train_logits = torch.cat([train_logits, random_query_logits], dim=1)
                                     if num_random_query == 2:
-                                        augmented_targs = torch.cat([tagsModified.to(device)[:, inv_mask], torch.ones_like(tagsModified[:,0]).unsqueeze(1), torch.zeros_like(tagsModified[:,0]).unsqueeze(1)], dim=1)
+                                        train_targets = torch.cat([train_targets, torch.ones_like(tagsModified[:, :1]), torch.zeros_like(tagsModified[:, :1])], dim=1)
                                     else:
-                                        augmented_targs = torch.cat([tagsModified.to(device)[:, inv_mask], *([torch.ones_like(tagsModified[:,0]).unsqueeze(1)] * num_random_query)], dim=1)
-                                    loss = criterion(torch.cat([outputs_all.to(device)[:, inv_mask], random_query_logits], dim=1), augmented_targs, neg_weight = loss_weight)
-                                else:
-                                    loss = criterion(outputs_all.to(device)[:, inv_mask], tagsModified.to(device)[:, inv_mask], neg_weight = loss_weight[inv_mask])
+                                        train_targets = F.pad(train_targets, (0, num_random_query), value=1)
+                                loss = criterion(train_logits, train_targets, neg_weight = loss_weight)
                             else:
                                 #loss = criterion(outputs_all.to(device), tagsModified.to(device), weight = matryoshka_loss_weights)
                                 loss = criterion(outputs_all.to(device), tagsModified.to(device), weight = loss_weight)
@@ -1865,7 +1869,6 @@ def trainCycle(image_datasets, model):
                             with model.no_sync() if not need_ddp_sync else contextlib.nullcontext():
                                 scaler.scale(loss_for_backward).backward()
                             if((i+1) % FLAGS['gradient_accumulation_iterations'] == 0):
-                                torch.cuda.synchronize()
                                 scaler.unscale_(optimizer)
                                 nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, norm_type=2)
                                 scaler.step(optimizer)
@@ -1944,7 +1947,7 @@ def trainCycle(image_datasets, model):
                     full_metrics = metric_tracker.compute()
                     # macro average
                     if FLAGS['use_tag_kfold']:
-                        multiAccuracy = torch.tensor([full_metrics[name][inv_mask].mean() for name in metric_names])
+                        multiAccuracy = torch.tensor([full_metrics[name][train_indices].mean() for name in metric_names])
                         multiAccuracyHoldout = torch.tensor([full_metrics[name][mask].mean() for name in metric_names])
                     else:
                         multiAccuracy = torch.tensor([full_metrics[name].mean() for name in metric_names])
@@ -2000,7 +2003,7 @@ def trainCycle(image_datasets, model):
                         #print(f't score mean: {t_stat.mean()} std: {t_stat.std()}')
                         #t_p_values = scipy.stats.ttest_ind_from_stats(dist_tracker.pos_mean.cpu().numpy(), dist_tracker.pos_std.cpu().numpy(), dist_tracker.pos_count.cpu().numpy(), dist_tracker.neg_mean.cpu().numpy(), dist_tracker.neg_std.cpu().numpy(), dist_tracker.neg_count.cpu().numpy(), equal_var=False, alternative="greater").pvalue
                         if FLAGS['use_tag_kfold']:
-                            print(f"cohen's d mean: {cohen_d_scores[inv_mask].mean()}, std: {cohen_d_scores[inv_mask].std()}, pos mean: {dist_tracker.pos_mean.detach()[inv_mask].mean()}, neg mean: {dist_tracker.neg_mean.detach()[inv_mask].mean()}")
+                            print(f"cohen's d mean: {cohen_d_scores[train_indices].mean()}, std: {cohen_d_scores[train_indices].std()}, pos mean: {dist_tracker.pos_mean.detach()[train_indices].mean()}, neg mean: {dist_tracker.neg_mean.detach()[train_indices].mean()}")
                             print(f"holdout: cohen's d mean: {cohen_d_scores[mask].mean()}, std: {cohen_d_scores[mask].std()}, pos mean: {dist_tracker.pos_mean.detach()[mask].mean()}, neg mean: {dist_tracker.neg_mean.detach()[mask].mean()}")
                         else:
                             print(f"cohen's d mean: {cohen_d_scores.mean()}, std: {cohen_d_scores.std()}, pos mean: {dist_tracker.pos_mean.detach().mean()}, neg mean: {dist_tracker.neg_mean.detach().mean()}")

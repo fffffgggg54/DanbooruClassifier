@@ -885,7 +885,7 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
         class_embed: torch.Tensor,
         in_drop: float = 0.0,
         embed_drop: float = 0.1,
-        head_drop: float = 0.0,
+        head_drop: float | tuple[float, float] = 0.0,
         embed_norm: bool = True,
         norm_layer: type[nn.Module] = nn.LayerNorm,
         use_query_noise: bool = False,
