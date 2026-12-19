@@ -58,7 +58,6 @@ except:
     do_plot = False
 import re
 
-import torchmetrics
 from torchmetrics import MetricCollection
 from torchmetrics.classification import MultilabelRecall, MultilabelPrecision, MultilabelF1Score, MultilabelSpecificity
 
@@ -1376,13 +1375,28 @@ def modelSetup(classes):
     
     return model
     
-def getDataLoader(dataset, batch_size, epoch, use_dist_sampler):
+def getDataLoader(dataset, batch_size, epoch, use_dist_sampler, drop_last=True):
     distSampler = None
     if(use_dist_sampler):
-        distSampler = DistributedSampler(dataset=dataset, shuffle=True, seed=17, drop_last=True)
+        distSampler = DistributedSampler(dataset=dataset, shuffle=True, seed=17, drop_last=drop_last)
         distSampler.set_epoch(epoch)
         return torch.utils.data.DataLoader(dataset, batch_size = batch_size, sampler=distSampler, num_workers=FLAGS['num_workers'], persistent_workers = False, prefetch_factor=3, pin_memory = True, generator=torch.Generator().manual_seed(41))
     return torch.utils.data.DataLoader(dataset, batch_size = batch_size, shuffle=True, num_workers=FLAGS['num_workers'], persistent_workers = False, prefetch_factor=2, pin_memory = True, generator=torch.Generator().manual_seed(41))
+
+
+def _gather_validation_batch(batch, world_size, padding):
+    """Gather equal-sized batches and discard the sampler's repeated rows."""
+    if world_size == 1:
+        return batch.cpu()
+
+    gathered = [torch.empty_like(batch) for _ in range(world_size)] if dist.get_rank() == 0 else None
+    dist.gather(batch, gather_list=gathered)
+    if gathered is not None:
+        # [PyTorch] DistributedSampler assigns padded indices to the last ranks.
+        for rank in range(world_size - padding, world_size):
+            gathered[rank] = gathered[rank][:-1]
+        return torch.cat(gathered).cpu()
+
 
 def trainCycle(image_datasets, model):
     #print("starting training")
@@ -1534,7 +1548,10 @@ def trainCycle(image_datasets, model):
         #prior = MLCSL.ComputePrior(classes, device)
         epochTime = time.time()
         
-        dataloaders = {x: getDataLoader(image_datasets[x], FLAGS['batch_size'], epoch, FLAGS['use_ddp']) for x in image_datasets} # set up dataloaders
+        dataloaders = {
+            phase: getDataLoader(dataset, FLAGS['batch_size'], epoch, FLAGS['use_ddp'], drop_last=phase == 'train')
+            for phase, dataset in image_datasets.items()
+        }
 
         if FLAGS['use_lr_scheduler']:
             scheduler = optim.lr_scheduler.OneCycleLR(optimizer, max_lr=FLAGS['learning_rate'], steps_per_epoch=len(dataloaders['train']), epochs=FLAGS['num_epochs'], pct_start=FLAGS['lr_warmup_epochs']/FLAGS['num_epochs'])
@@ -1752,7 +1769,14 @@ def trainCycle(image_datasets, model):
                                         multiAccuracy = cm_tracker.update(preds.detach(), tagBatch.to(device))
                                     if(firstLoop): print("got CM update")
                                 '''
-                                metric_tracker.update(preds.detach(), tagBatch)
+                                padding = 0
+                                if phase == 'val' and i + 1 == len(dataloaders[phase]):
+                                    padding = (-dataset_sizes[phase]) % world_size
+                                padded = padding and dist.get_rank() >= world_size - padding
+                                if padded:
+                                    metric_tracker.update(preds[:-1], tagBatch[:-1])
+                                else:
+                                    metric_tracker.update(preds.detach(), tagBatch)
                             
                         outputs = outputs.float()
                         '''
@@ -1776,7 +1800,10 @@ def trainCycle(image_datasets, model):
 
                         # [PyTorch] DistributionTracker combines the ranks' statistics.
                         # Passing a gathered batch here would count each image once per rank.
-                        dist_tracker(outputs, tagsModified)
+                        if padded:
+                            dist_tracker(outputs[:-1], tagsModified[:-1])
+                        else:
+                            dist_tracker(outputs, tagsModified)
                         if(firstLoop): print("got dist tracker update")
                         
                         # loss weighing
@@ -1911,40 +1938,17 @@ def trainCycle(image_datasets, model):
                             torch.cuda.memory._record_memory_history(enabled=None)
                         exit()
                     '''
-                    if (phase == 'val'):
-                        # for mAP calculation
-                        # FIXME this is super slow and bottlenecked, figure out a faster way to do validation with correctly calculated metrics
-                        if(FLAGS['use_ddp'] == True):
-                            targets_all = None
-                            preds_all = None
-                            if FLAGS['store_latents']: latent_features_all = None
-                            if(is_head_proc):
-                                targets_all = [torch.zeros_like(tagBatch) for _ in range(dist.get_world_size())]
-                                preds_all = [torch.zeros_like(preds) for _ in range(dist.get_world_size())]
-                                if FLAGS['store_latents']: latent_features_all = [torch.zeros_like(latent_features) for _ in range(dist.get_world_size())]
-                            torch.distributed.gather(tagBatch, gather_list = targets_all, async_op=False)
-                            torch.distributed.gather(preds, gather_list = preds_all, async_op=False)
-                            if FLAGS['store_latents']: torch.distributed.gather(latent_features, gather_list = latent_features_all, async_op=False)
-                            if(is_head_proc):
-                                targets_all = torch.cat(targets_all).detach().cpu()
-                                preds_all = torch.cat(preds_all).detach().cpu()
-                                if FLAGS['store_latents']: latent_features_all = torch.cat(latent_features_all).detach().cpu()
-                        else:
-                            targets_all = tags
-                            preds_all = preds.detach().cpu()
-                            if FLAGS['store_latents']: latent_features_all = latent_features.detach().cpu()
-                        
+                    if phase == 'val':
+                        targets_all = _gather_validation_batch(tagBatch, world_size, padding)
+                        preds_all = _gather_validation_batch(preds, world_size, padding)
+                        if FLAGS['store_latents']:
+                            latent_features_all = _gather_validation_batch(latent_features, world_size, padding)
                         if is_head_proc:
-                            targets_running.append(targets_all.detach().clone())
-                            preds_running.append(preds_all.detach().clone())
-                            if FLAGS['store_latents']: latent_features_running.append(latent_features_all.detach().clone())
-                            
-                            #AP_ema.append(MLCSL.mAP(targets, preds_ema))
-                            #AccuracyRunning.append(multiAccuracy)
-                            targets_all = None
-                            preds_all = None
-                            if FLAGS['store_latents']: latent_features_all = None
-            
+                            targets_running.append(targets_all)
+                            preds_running.append(preds_all)
+                            if FLAGS['store_latents']:
+                                latent_features_running.append(latent_features_all)
+
                 #print(device)
                 if i % stepsPerPrintout == 0:
                     torch.cuda.synchronize()
@@ -1982,21 +1986,12 @@ def trainCycle(image_datasets, model):
                     #print('[%d/%d][%d/%d]\tLoss: %.4f\tImages/Second: %.4f\tAccuracy: %.2f\tP4: %.2f\t%s' % (epoch, FLAGS['num_epochs'], i, len(dataloaders[phase]), loss, imagesPerSecond, accuracy, multiAccuracy.mean(dim=0) * 100, textOutput))
                     
                     if is_head_proc:
-                        if (phase == 'train'):
-                            #targets_batch = tags.numpy(force=True)
-                            #preds_regular_batch = preds.detach().numpy(force=True)
-                            #accuracy = MLCSL.mAP(targets_batch, preds_regular_batch)
+                        accuracy_text = ""
+                        if phase == 'train':
                             accuracy = MLCSL.batch_average_precision(preds, tagBatch).mean()
-                        else:
-                            targets = torch.cat(targets_running)
-                            preds_regular = torch.cat(preds_running)
-                            #preds_ema = output_ema.cpu().detach().numpy()
-                            #accuracy = MLCSL.mAP(targets.numpy(force=True), preds_regular.numpy(force=True))
-                            accuracy = torchmetrics.functional.classification.multilabel_average_precision(preds_regular.to(device), targets.long().to(device), len(classes))
-                        
-                        if(firstLoop): print("got mAP")
+                            accuracy_text = f"Accuracy: {accuracy * 100:.2f}\t"
                         torch.set_printoptions(linewidth = 200, sci_mode = False)
-                        print(f"[{epoch}/{FLAGS['num_epochs']}][{i}/{len(dataloaders[phase])}]\tLoss: {loss.detach():.4f}\tImages/Second: {imagesPerSecond:.4f}\tAccuracy: {accuracy * 100:.2f}\t {[f'{num:.4f}' for num in list((multiAccuracy.detach() * 100))]}\t{textOutput}")
+                        print(f"[{epoch}/{FLAGS['num_epochs']}][{i}/{len(dataloaders[phase])}]\tLoss: {loss.detach():.4f}\tImages/Second: {imagesPerSecond:.4f}\t{accuracy_text} {[f'{num:.4f}' for num in list((multiAccuracy.detach() * 100))]}\t{textOutput}")
                         if FLAGS['use_tag_kfold']: print(f'kfold holdout perfomance metrics: {[f'{num:.4f}' for num in list((multiAccuracyHoldout.detach() * 100))]}')
                         torch.set_printoptions(profile='default')
                         if(firstLoop): print("info print call")
@@ -2059,9 +2054,16 @@ def trainCycle(image_datasets, model):
             full_metrics = metric_tracker.compute()
             full_metrics = torch.column_stack([full_metrics[name] for name in metric_names])
             if ((phase == 'val') and (FLAGS['skip_test_set'] == False or epoch == FLAGS['num_epochs'] - 1) and is_head_proc):
+                targets_running = torch.cat(targets_running)
+                preds_running = torch.cat(preds_running)
+                ap = MLCSL.validation_average_precision(preds_running, targets_running, device)
+                print(f"Validation mAP ({len(targets_running)} images): {ap.mean() * 100:.4f}%")
+                if FLAGS['use_tag_kfold']:
+                    print(f"Seen mAP: {ap[train_indices].mean() * 100:.4f}%  Holdout mAP: {ap[mask].mean() * 100:.4f}%")
+
                 if(epoch == FLAGS['num_epochs'] - 1):
                     print("saving eval data")
-                    modelOutputs = {'labels':torch.cat(targets_running).cpu(), 'preds':torch.cat(preds_running).cpu()}
+                    modelOutputs = {'labels': targets_running, 'preds': preds_running}
                     #print(modelOutputs)
                     cachePath = FLAGS['modelDir'] + "evalOutputs.pkl.bz2"
                     with bz2.BZ2File(cachePath, 'w') as cachedSample: cPickle.dump(modelOutputs, cachedSample)
@@ -2187,7 +2189,6 @@ def trainCycle(image_datasets, model):
                 #lastPrior = prior.avg_pred_train
                 #if(is_head_proc): print(lastPrior[:30])
                 
-                #mAP_score_regular = MLCSL.mAP(torch.cat(targets_running).numpy(force=True), torch.cat(preds_running).numpy(force=True))
                 #mAP_score_ema = np.mean(AP_ema)
                 #if(is_head_proc): print("mAP score regular {:.2f}".format(mAP_score_regular))
                 #top_mAP = max(mAP_score_regular, mAP_score_ema)

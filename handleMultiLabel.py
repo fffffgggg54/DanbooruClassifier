@@ -2609,6 +2609,18 @@ def batch_average_precision(preds: Tensor, target: Tensor) -> Tensor:
     delta_recall = recall - F.pad(recall[:, :-1], (1, 0))
     return (precision * delta_recall).sum(1)
 
+
+@torch.no_grad()
+def validation_average_precision(preds: Tensor, target: Tensor, device, chunk_size=64) -> Tensor:
+    """Rank all validation images for each tag, limiting sort workspace to one group of tags."""
+    preds = preds.to(device)
+    target = target.to(device=device, dtype=torch.uint8)
+    return torch.cat([
+        batch_average_precision(p, t)
+        for p, t in zip(preds.split(chunk_size, dim=1), target.split(chunk_size, dim=1))
+    ])
+
+
 def average_precision(output, target):
     epsilon = 1e-8
 
