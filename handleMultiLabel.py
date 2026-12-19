@@ -25,6 +25,11 @@ import scipy.stats
 
 from typing import Optional
 
+if __package__:
+    from .kernels import FusedCrossSwiGLU, can_use_fused_cross_swiglu_kernels
+else:
+    from kernels import FusedCrossSwiGLU, can_use_fused_cross_swiglu_kernels
+
 
 
 
@@ -878,6 +883,12 @@ class CrossSwiGLUOptimized(nn.Module):
 
 
 class ClassEmbedClassifierHeadOptimized(nn.Module):
+    """Use Triton for supported training batches and PyTorch for all other calls.
+
+    Set use_kernels=False to use PyTorch throughout, including for higher-order
+    gradients. The two paths sample different dropout masks for the same seed.
+    """
+
     def __init__(
         self,
         num_features: int,
@@ -896,6 +907,7 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
         pre_norm: bool = False,
         hidden_features: int = 2048,
         chunk_size: int = 256,
+        use_kernels: bool = True,
     ):
         super().__init__()
 
@@ -920,6 +932,7 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
         self.use_random_query = use_random_query
         self.num_random_query = num_random_query
         self.share_random_queries = share_random_queries
+        self.use_kernels = use_kernels
         self.chunk_size = chunk_size
 
         self.ffn = CrossSwiGLUOptimized(
@@ -1058,24 +1071,31 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
             q = self.embed_norm(q)
             q = self.embed_drop(q)
 
-            logits = self.ffn.forward_logits(
-                x,
-                q,
-                chunk_size=self.chunk_size,
-            )
-
-            if self.use_random_query and self.training:
-                random_q = self._make_random_queries(x)
-
-                random_logits = self.ffn.forward_logits(
+            if can_use_fused_cross_swiglu_kernels(self, x, q):
+                if self.use_random_query:
+                    # Project the images once for both sets of queries.
+                    q = torch.cat((q, self._make_random_queries(x)))
+                return FusedCrossSwiGLU.logits(self.ffn, x, q)
+            
+            else:
+                logits = self.ffn.forward_logits(
                     x,
-                    random_q,
+                    q,
                     chunk_size=self.chunk_size,
                 )
 
-                logits = torch.cat([logits, random_logits], dim=1)
+                if self.use_random_query and self.training:
+                    random_q = self._make_random_queries(x)
 
-            return logits
+                    random_logits = self.ffn.forward_logits(
+                        x,
+                        random_q,
+                        chunk_size=self.chunk_size,
+                    )
+
+                    logits = torch.cat([logits, random_logits], dim=1)
+
+                return logits
 
 def stepAtThreshold(x, threshold, k=5, base=10):
     return 1 / (1 + torch.pow(base, (0 - k) * (x - threshold)))
