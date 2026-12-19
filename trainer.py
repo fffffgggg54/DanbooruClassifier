@@ -409,6 +409,7 @@ elif currGPU == 'v100':
 
     FLAGS['num_workers'] = 10
     FLAGS['postDataServerWorkerCount'] = 0
+    FLAGS['cuda_prefetch'] = True
     if(FLAGS['device'] == 'cpu'): FLAGS['num_workers'] = 2
 
     # training config
@@ -1635,7 +1636,10 @@ def trainCycle(image_datasets, model):
                 ) as prof:
             '''
             
-            loaderIterable = enumerate(dataloaders[phase])
+            batches = dataloaders[phase]
+            if phase == 'train' and FLAGS.get('cuda_prefetch', False):
+                batches = danbooruDataset.prefetch_to_cuda(batches, device)
+            loaderIterable = enumerate(batches)
             if(firstLoop): print("got loader iterable")
             #if(is_head_proc): torch.cuda.memory._record_memory_history(enabled='all')
             for i, (images, tags) in loaderIterable:

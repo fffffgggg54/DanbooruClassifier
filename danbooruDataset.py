@@ -1216,6 +1216,30 @@ def _ensure_cache(path, posts, tags=None, *, bitset=False):
             build_csr_tags(posts, tags, path)
 
 
+def prefetch_to_cuda(loader, device):
+    """Copy the next pinned batch while the model processes the current one."""
+    stream = torch.cuda.Stream(device=device)
+    batches = iter(loader)
+
+    def stage():
+        batch = next(batches, None)
+        if batch is None:
+            return None
+        with torch.cuda.stream(stream):
+            return tuple(t.to(device, non_blocking=True) for t in batch)
+
+    ready = stage()
+    while ready is not None:
+        compute = torch.cuda.current_stream(device)
+        # Wait only for this batch. The next transfer can overlap the model.
+        compute.wait_stream(stream)
+        # [PyTorch] Keep the storage alive until the compute stream finishes with it.
+        for tensor in ready:
+            tensor.record_stream(compute)
+        current, ready = ready, stage()
+        yield current
+
+
 class DanbooruDatasetV2(_MappedArrays, torch.utils.data.Dataset):
     """Look up each image and its tags by the original DataFrame row index.
 
