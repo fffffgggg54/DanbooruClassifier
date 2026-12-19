@@ -408,7 +408,7 @@ elif currGPU == 'v100':
     # dataloader config
 
     FLAGS['num_workers'] = 10
-    FLAGS['postDataServerWorkerCount'] = 3
+    FLAGS['postDataServerWorkerCount'] = 0
     if(FLAGS['device'] == 'cpu'): FLAGS['num_workers'] = 2
 
     # training config
@@ -735,7 +735,9 @@ def getSubsetByID(dataset, postData, lower, upper, div = 1000):
             print("saving subset pickled subset information to " + subsetName)
             indices.to_pickle(subsetName)
     '''
-    return torch.utils.data.Subset(dataset, postData[lower <= postData['id'] % 1000][upper > postData['id'] % 1000].index.tolist())
+    remainder = postData['id'] % 1000
+    indices = postData.index[(remainder >= lower) & (remainder < upper)].to_numpy(dtype=np.int64, copy=False)
+    return torch.utils.data.Subset(dataset, indices)
 
 def getData():
     global classes
@@ -855,13 +857,14 @@ def getData():
         
         global myDataset
         if currGPU == 'v100' or currGPU == '3090':
-            myDataset = danbooruDataset.DanbooruDatasetWithServer(
+            myDataset = danbooruDataset.DanbooruDatasetV2(
                 postData,
                 tagData,
                 FLAGS['imageRoot'],
                 FLAGS['cacheRoot'],
                 FLAGS['image_size'],
-                FLAGS['postDataServerWorkerCount'])
+                FLAGS['postDataServerWorkerCount'],
+                bind_rank_numa=True)
         
         else:
             myDataset = danbooruDataset.DanbooruDatasetWithServerAndReader(
