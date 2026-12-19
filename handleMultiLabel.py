@@ -1459,26 +1459,22 @@ def generate_loss_weights(logits, labels, dist_tracker, clip_dist=0.95, eps=1e-8
 
 # gemini-2.5-pro
 class DistributionTracker(nn.Module):
-    """
-    A PyTorch module to track the cumulative running statistics of distributions 
-    for positive and negative classes using a numerically stable, vectorized, one-pass algorithm.
+    """Track positive and negative logit statistics for each class across ranks.
 
-    This implementation is based on the parallel algorithm for updating variance, which is an
-    extension of Welford's online algorithm. It is DDP-aware and correctly synchronizes
-    batch-level statistics to avoid feedback loops and numerical explosion.
+    With opt_dist=True, the running means and variances carry gradients for
+    the latest batch only. grad_mask selects which classes can receive those
+    gradients. Use the same auxiliary loss on every DDP rank.
     """
-    def __init__(self, num_features: int = 1, eps: float = 1e-8):
-        """
-        Initializes the tracker.
-
-        Args:
-            num_features (int): The number of features or classes to track independently.
-            eps (float): A small epsilon value to prevent division by zero for numerical stability.
-        """
+    def __init__(self, num_features: int = 1, eps: float = 1e-8, *, opt_dist: bool = False,
+                 grad_mask: Optional[Tensor] = None):
         super().__init__()
         self.eps = eps
-        
-        # Buffers to store the CUMULATIVE statistics for the entire dataset seen so far.
+        self.opt_dist = opt_dist
+        if grad_mask is not None and (grad_mask.dtype != torch.bool or grad_mask.shape != (num_features,)):
+            raise ValueError("grad_mask must have one boolean per class")
+        self.register_buffer("grad_mask", grad_mask, persistent=False)
+        self._current_pos = self._current_neg = None
+
         self.register_buffer('_pos_count', torch.zeros(num_features))
         self.register_buffer('_pos_mean', torch.zeros(num_features))
         self.register_buffer('_pos_m2', torch.zeros(num_features)) # M2 = Sum of squares of differences from the current mean
@@ -1487,159 +1483,100 @@ class DistributionTracker(nn.Module):
         self.register_buffer('_neg_mean', torch.zeros(num_features))
         self.register_buffer('_neg_m2', torch.zeros(num_features))
 
-    def _combine_stats(self, counts, means, m2s):
-        """
-        Combines statistics from multiple disjoint sets into one, using the parallel variance algorithm.
-        
-        Args:
-            counts (torch.Tensor): Tensor of shape [N, K] where N is number of sets, K is num_features.
-            means (torch.Tensor): Tensor of shape [N, K].
-            m2s (torch.Tensor): Tensor of shape [N, K].
-        
-        Returns:
-            A tuple of (combined_count, combined_mean, combined_m2).
-        """
-        total_count = counts.sum(dim=0)
-        active_mask = total_count > 0
-        
-        combined_mean = torch.zeros_like(self._pos_mean)
-        combined_m2 = torch.zeros_like(self._pos_m2)
+    @staticmethod
+    def _batch_stats(logits, mask):
+        count = mask.sum(dim=0)
+        # A class missing from this rank contributes zero to both sums.
+        mean = (logits * mask).sum(dim=0) / count.clamp_min(1)
+        m2 = ((logits - mean).square() * mask).sum(dim=0)
+        return count, mean, m2
 
-        if active_mask.any():
-            # Calculate the new global mean via a weighted average of the local means
-            weighted_means = means * counts
-            combined_mean[active_mask] = weighted_means.sum(dim=0)[active_mask] / (total_count[active_mask] + self.eps)
+    @staticmethod
+    def _combine_stats(counts, means, m2s):
+        """Merge disjoint batches using the parallel variance formula."""
+        count = counts.sum(dim=0)
+        mean = (means * counts).sum(dim=0) / count.clamp_min(1)
+        # Each group's M2 measures deviations from its own mean. Include
+        # the distance from that mean to the combined mean as well.
+        m2 = m2s.sum(dim=0) + ((means - mean).square() * counts).sum(dim=0)
+        return count, mean, m2
 
-            # Calculate the M2 correction term
-            delta = means[:, active_mask] - combined_mean[active_mask]
-            m2_correction = (delta**2 * counts[:, active_mask]).sum(dim=0)
-            
-            combined_m2[active_mask] = m2s.sum(dim=0)[active_mask] + m2_correction
-            
-        return total_count, combined_mean, combined_m2
-
-    def _update_buffers(self, batch_count, batch_mean, batch_m2, is_positive):
-        """
-        Updates the module's cumulative buffers with a new set of batch statistics.
-        """
-        if batch_count.sum() == 0:
-            return # Nothing to update
-
-        if is_positive:
-            old_count, old_mean, old_m2 = self._pos_count, self._pos_mean, self._pos_m2
+    def _gather_stats(self, pos, neg):
+        # Pack six values per class into one collective, regardless of batch size.
+        local = torch.stack((*pos, *neg))
+        if local.requires_grad:
+            # [PyTorch] The backward pass sums contributions from all ranks.
+            # DDP averages the resulting parameter gradients during backward.
+            from torch.distributed.nn.functional import all_gather
+            gathered = all_gather(local)
         else:
-            old_count, old_mean, old_m2 = self._neg_count, self._neg_mean, self._neg_m2
-        
-        # Combine the existing cumulative stats with the new batch stats
-        combined_count, combined_mean, combined_m2 = self._combine_stats(
-            torch.stack([old_count, batch_count]),
-            torch.stack([old_mean, batch_mean]),
-            torch.stack([old_m2, batch_m2])
-        )
+            gathered = [torch.empty_like(local) for _ in range(torch.distributed.get_world_size())]
+            torch.distributed.all_gather(gathered, local)
 
-        # Update the buffers in-place
-        if is_positive:
-            self._pos_count.copy_(combined_count)
-            self._pos_mean.copy_(combined_mean)
-            self._pos_m2.copy_(combined_m2)
-        else:
-            self._neg_count.copy_(combined_count)
-            self._neg_mean.copy_(combined_mean)
-            self._neg_m2.copy_(combined_m2)
+        pc, pm, pm2, nc, nm, nm2 = torch.stack(gathered).unbind(dim=1)
+        return (self._combine_stats(pc.detach(), pm, pm2),
+                self._combine_stats(nc.detach(), nm, nm2))
+
+    def _update_buffers(self, history, batch):
+        # Stack copies the previous values before we overwrite the buffers.
+        counts, means, m2s = (torch.stack(pair) for pair in zip(history, batch))
+        count, mean, m2 = self._combine_stats(counts, means, m2s)
+        with torch.no_grad():
+            for buffer, value in zip(history, (count, mean, m2)):
+                buffer.copy_(value)
+        if mean.requires_grad:
+            return mean, m2
 
     def forward(self, logits: torch.Tensor, labels: torch.Tensor):
-        """
-        Updates the running statistics. In a DDP environment, this method
-        gathers batch statistics from all processes, combines them, and then applies
-        a single, correct update to the cumulative state on all processes.
-
-        Args:
-            logits (torch.Tensor): The input logits, shape [B, K].
-            labels (torch.Tensor): The corresponding binary labels (0 or 1), shape [B, K].
-        """
-        logits = logits.detach().to(self._pos_mean.dtype)
+        """Pass this rank's logits and binary labels once per batch."""
+        self._current_pos = self._current_neg = None
+        if not self.opt_dist:
+            logits = logits.detach()
+        elif self.grad_mask is not None and torch.is_grad_enabled():
+            # Track held-out classes for reporting while blocking their loss gradients.
+            logits = torch.where(self.grad_mask, logits, logits.detach())
+        logits = logits.to(self._pos_mean.dtype)
         labels = labels.detach().to(self._pos_mean.dtype)
 
-        # 1. CALCULATE LOCAL BATCH STATISTICS (DELTAS)
-        # --- Positive Stats ---
-        pos_labels = labels
-        batch_pos_count = pos_labels.sum(dim=0)
-        batch_pos_mean = torch.zeros_like(self._pos_mean)
-        batch_pos_m2 = torch.zeros_like(self._pos_m2)
-        
-        active_pos = batch_pos_count > 0
-        if active_pos.any():
-            batch_pos_sum = (logits[:, active_pos] * pos_labels[:, active_pos]).sum(dim=0)
-            batch_pos_mean[active_pos] = batch_pos_sum / (batch_pos_count[active_pos] + self.eps)
-            batch_pos_m2[active_pos] = (((logits[:, active_pos] - batch_pos_mean[active_pos])**2) * pos_labels[:, active_pos]).sum(dim=0)
-
-        # --- Negative Stats ---
-        neg_labels = 1 - labels
-        batch_neg_count = neg_labels.sum(dim=0)
-        batch_neg_mean = torch.zeros_like(self._neg_mean)
-        batch_neg_m2 = torch.zeros_like(self._neg_m2)
-
-        active_neg = batch_neg_count > 0
-        if active_neg.any():
-            batch_neg_sum = (logits[:, active_neg] * neg_labels[:, active_neg]).sum(dim=0)
-            batch_neg_mean[active_neg] = batch_neg_sum / (batch_neg_count[active_neg] + self.eps)
-            batch_neg_m2[active_neg] = (((logits[:, active_neg] - batch_neg_mean[active_neg])**2) * neg_labels[:, active_neg]).sum(dim=0)
-
-        # 2. SYNCHRONIZE BATCH STATISTICS IN DDP
+        pos = self._batch_stats(logits, labels)
+        neg = self._batch_stats(logits, 1 - labels)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
-            world_size = torch.distributed.get_world_size()
-            
-            # Gather all local batch stats from all GPUs
-            pos_counts = [torch.zeros_like(batch_pos_count) for _ in range(world_size)]
-            pos_means = [torch.zeros_like(batch_pos_mean) for _ in range(world_size)]
-            pos_m2s = [torch.zeros_like(batch_pos_m2) for _ in range(world_size)]
-            neg_counts = [torch.zeros_like(batch_neg_count) for _ in range(world_size)]
-            neg_means = [torch.zeros_like(batch_neg_mean) for _ in range(world_size)]
-            neg_m2s = [torch.zeros_like(batch_neg_m2) for _ in range(world_size)]
+            pos, neg = self._gather_stats(pos, neg)
 
-            torch.distributed.all_gather(pos_counts, batch_pos_count)
-            torch.distributed.all_gather(pos_means, batch_pos_mean)
-            torch.distributed.all_gather(pos_m2s, batch_pos_m2)
-            torch.distributed.all_gather(neg_counts, batch_neg_count)
-            torch.distributed.all_gather(neg_means, batch_neg_mean)
-            torch.distributed.all_gather(neg_m2s, batch_neg_m2)
-            
-            # Combine the gathered stats into a single "mega-batch"
-            batch_pos_count, batch_pos_mean, batch_pos_m2 = self._combine_stats(
-                torch.stack(pos_counts), torch.stack(pos_means), torch.stack(pos_m2s))
-            batch_neg_count, batch_neg_mean, batch_neg_m2 = self._combine_stats(
-                torch.stack(neg_counts), torch.stack(neg_means), torch.stack(neg_m2s))
-        
-        # 3. UPDATE CUMULATIVE BUFFERS with the (potentially synced) batch statistics
-        # This update is now identical across all processes.
-        self._update_buffers(batch_pos_count, batch_pos_mean, batch_pos_m2, is_positive=True)
-        self._update_buffers(batch_neg_count, batch_neg_mean, batch_neg_m2, is_positive=False)
+        # Keep the current graph separate from the history used by the next call.
+        self._current_pos = self._update_buffers((self._pos_count, self._pos_mean, self._pos_m2), pos)
+        self._current_neg = self._update_buffers((self._neg_count, self._neg_mean, self._neg_m2), neg)
 
-
-    # --- Property definitions for easy access to statistics ---
     @property
-    def pos_mean(self): return self._pos_mean
+    def pos_mean(self):
+        return self._pos_mean if self._current_pos is None else self._current_pos[0]
+
     @property
     def pos_count(self): return self._pos_count
+
     @property
     def pos_var(self):
-        # Use count-1 for unbiased estimate, clamp to avoid division by zero
-        variance = self._pos_m2 / (self._pos_count - 1).clamp(min=self.eps)
-        return variance.clamp(min=self.eps)
+        m2 = self._pos_m2 if self._current_pos is None else self._current_pos[1]
+        return (m2 / (self._pos_count - 1).clamp_min(1)).clamp_min(self.eps)
+
     @property
     def pos_std(self): return torch.sqrt(self.pos_var)
 
     @property
-    def neg_mean(self): return self._neg_mean
+    def neg_mean(self):
+        return self._neg_mean if self._current_neg is None else self._current_neg[0]
+
     @property
     def neg_count(self): return self._neg_count
+
     @property
     def neg_var(self):
-        variance = self._neg_m2 / (self._neg_count - 1).clamp(min=self.eps)
-        return variance.clamp(min=self.eps)
+        m2 = self._neg_m2 if self._current_neg is None else self._current_neg[1]
+        return (m2 / (self._neg_count - 1).clamp_min(1)).clamp_min(self.eps)
+
     @property
     def neg_std(self): return torch.sqrt(self.neg_var)
-        
+
     @property
     def log_odds(self):
         p_pos = (self._pos_count + self.eps) / (self._pos_count + self._neg_count + self.eps)

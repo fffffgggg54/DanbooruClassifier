@@ -1559,7 +1559,10 @@ def trainCycle(image_datasets, model):
             phase = phases[currPhase]
             
             #cm_tracker = MLCSL.MetricTracker()
-            dist_tracker = MLCSL.DistributionTracker(num_features = len(classes)).to(device)
+            dist_tracker = MLCSL.DistributionTracker(
+                num_features=len(classes), opt_dist=FLAGS.get('opt_dist', False),
+                grad_mask=inv_mask if FLAGS['use_tag_kfold'] else None
+            ).to(device)
 
             #if FLAGS['use_tag_kfold']:
             #    cm_tracker_holdout = MLCSL.MetricTracker()
@@ -1732,16 +1735,6 @@ def trainCycle(image_datasets, model):
                             #predsModified=preds
                             #multiAccuracy = MLCSL.getAccuracy(predsModified.to(device2), tagBatch.to(device2))
                             
-                            if FLAGS['use_ddp']:
-                                all_logits = [torch.ones_like(outputs) for _ in range(dist.get_world_size())]
-                                torch.distributed.all_gather(all_logits, outputs)
-                                if(FLAGS['opt_dist']): all_logits[dist.get_rank()] = outputs
-                                all_logits = torch.cat(all_logits)
-                            else:
-                                all_logits = outputs
-                            #dist_tracker.set_device(all_logits.device)
-                            
-                            
                             with torch.no_grad():
                                 '''
                                 
@@ -1756,15 +1749,6 @@ def trainCycle(image_datasets, model):
                                     if(firstLoop): print("got CM update")
                                 '''
                                 metric_tracker.update(preds.detach(), tagBatch)
-                                
-                                
-                                if not FLAGS['splc']:
-                                    if FLAGS['use_ddp']:
-                                        all_tags = torch.empty(dist.get_world_size() * tagBatch.shape[0], tagBatch.shape[1], device=outputs.device, dtype=tagBatch.dtype)
-                                        torch.distributed.all_gather_into_tensor(all_tags, tagBatch)
-                                    else:
-                                        all_tags = tagBatch
-                                    #dist_tracker(all_logits.to(torch.float64), all_tags.to(torch.long))
                             
                         outputs = outputs.float()
                         '''
@@ -1785,15 +1769,10 @@ def trainCycle(image_datasets, model):
                                 #targs = torch.where(preds > offset.detach(), torch.tensor(1).to(preds), labels) # hard SPLC
                                 #tagsModified = ((1 - tagsModified) * MLCSL.stepAtThreshold(preds, offset) + tagsModified) # soft SPLC
                                 tagsModified = MLCSL.adjust_labels(outputs.detach(), tagsModified, dist_tracker, clip_dist = 0.95, clip_logit = 0.65)
-                                if FLAGS['use_ddp']:
-                                    all_tags = torch.empty(dist.get_world_size() * tagBatch.shape[0], tagBatch.shape[1], device=outputs.device, dtype=tagsModified.dtype)
 
-                                    torch.distributed.all_gather_into_tensor(all_tags, tagsModified)
-                                    #torch.distrubuted.all_gather_into_tensor(all_tags, tagBatch)
-                                else:
-                                    all_tags = tagsModified
-                        dist_tracker(all_logits.to(torch.float64), all_tags.to(torch.long))
-                        torch.cuda.synchronize()
+                        # [PyTorch] DistributionTracker combines the ranks' statistics.
+                        # Passing a gathered batch here would count each image once per rank.
+                        dist_tracker(outputs, tagsModified)
                         if(firstLoop): print("got dist tracker update")
                         
                         # loss weighing
@@ -1892,8 +1871,6 @@ def trainCycle(image_datasets, model):
                                 scaler.step(optimizer)
                                 scaler.update()
                                 optimizer.zero_grad(set_to_none=True)
-                                # FIXME new dist tracker doesn't support dist_opt
-                                #dist_tracker._zero_grad()
                                 
                                 #nn.utils.clip_grad_norm_(mlr_act.parameters(), max_norm=1.0, norm_type=2)
                                 #scaler.step(mlr_act_opt)
