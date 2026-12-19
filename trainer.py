@@ -1979,7 +1979,7 @@ def trainCycle(image_datasets, model):
                             #targets_batch = tags.numpy(force=True)
                             #preds_regular_batch = preds.detach().numpy(force=True)
                             #accuracy = MLCSL.mAP(targets_batch, preds_regular_batch)
-                            accuracy = torchmetrics.functional.classification.multilabel_average_precision(preds.detach().to(device), tagBatch.long().to(device), len(classes))
+                            accuracy = MLCSL.batch_average_precision(preds, tagBatch).mean()
                         else:
                             targets = torch.cat(targets_running)
                             preds_regular = torch.cat(preds_running)

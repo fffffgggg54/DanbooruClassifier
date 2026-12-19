@@ -2573,6 +2573,22 @@ class ConfusionMatrixBasedMetric(Metric):
 
 # non-torchmetrics-based metrics
 
+@torch.no_grad()
+def batch_average_precision(preds: Tensor, target: Tensor) -> Tensor:
+    """Return AP per class for a batch of probabilities and binary targets."""
+    scores, order = preds.T.contiguous().sort(dim=1, descending=True)
+    hits = target.T.contiguous().gather(1, order).float().cumsum(1)
+    precision = hits / torch.arange(1, scores.size(1) + 1, device=scores.device)
+    recall = hits / hits[:, -1:].clamp_min(1)
+
+    # [TorchMetrics] Equal scores share a threshold. Only the last item in
+    # each group contributes a change in recall. Classes without positives score zero.
+    last = torch.ones_like(scores, dtype=torch.bool)
+    last[:, :-1] = scores[:, :-1] != scores[:, 1:]
+    recall = recall.masked_fill(~last, 0).cummax(1).values
+    delta_recall = recall - F.pad(recall[:, :-1], (1, 0))
+    return (precision * delta_recall).sum(1)
+
 def average_precision(output, target):
     epsilon = 1e-8
 
