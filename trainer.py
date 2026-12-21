@@ -716,6 +716,11 @@ torch.backends.cuda.matmul.allow_tf32 = True
 # The flag below controls whether to allow TF32 on cuDNN. This flag defaults to True.
 torch.backends.cudnn.allow_tf32 = True
 
+torch.backends.cudnn.benchmark = True
+torch.backends.cudnn.benchmark_limit = 20
+torch.backends.cuda.matmul.allow_fp16_accumulation = False
+torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+
 
 '''
 serverProcessPool = []
@@ -1492,7 +1497,10 @@ def trainCycle(image_datasets, model):
         #mlr_act = DDP(mlr_act, device_ids=[FLAGS['device']], gradient_as_bucket_view=True)
         
     if(FLAGS['compile_model'] == True):
-        model = torch.compile(model)
+        #model = torch.compile(model)
+        model = torch.compile(model, options={
+            'layout_optimization': False,
+        })
     
     #mlr_act_opt = timm.optim.Adan(mlr_act.parameters(), lr=FLAGS['learning_rate'], weight_decay=FLAGS['weight_decay'])
     

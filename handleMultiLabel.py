@@ -26,9 +26,21 @@ import scipy.stats
 from typing import Optional
 
 if __package__:
-    from .kernels import FusedCrossSwiGLU, can_use_fused_cross_swiglu_kernels
+    from .kernels import (
+        FusedCrossSwiGLU,
+        FusedQueryPrep,
+        KERNEL_MODES,
+        can_use_fused_cross_swiglu_kernels,
+        can_use_fused_query_prep_kernels,
+    )
 else:
-    from kernels import FusedCrossSwiGLU, can_use_fused_cross_swiglu_kernels
+    from kernels import (
+        FusedCrossSwiGLU,
+        FusedQueryPrep,
+        KERNEL_MODES,
+        can_use_fused_cross_swiglu_kernels,
+        can_use_fused_query_prep_kernels,
+    )
 
 
 
@@ -885,8 +897,13 @@ class CrossSwiGLUOptimized(nn.Module):
 class ClassEmbedClassifierHeadOptimized(nn.Module):
     """Use Triton for supported training batches and PyTorch for all other calls.
 
-    Set use_kernels=False to use PyTorch throughout, including for higher-order
-    gradients. The two paths sample different dropout masks for the same seed.
+    Kernel options:
+      - use_kernels=False: use PyTorch throughout, including for higher-order gradients.
+      - kernel_mode: "full" (128-bit Philox SwiGLU + fused QueryPrep), "fast_swiglu"
+        (128-bit Philox SwiGLU + PyTorch query prep), or "exact_rng" (legacy per-element
+        Triton RNG mask + PyTorch query prep).
+      - kernel_deterministic: if True, use zero-atomic split-K reductions for bitwise
+        reproducible backward passes.
     """
 
     def __init__(
@@ -908,8 +925,15 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
         hidden_features: int = 2048,
         chunk_size: int = 256,
         use_kernels: bool = True,
+        kernel_mode: str = "full",
+        kernel_deterministic: bool = False,
     ):
         super().__init__()
+
+        if kernel_mode not in KERNEL_MODES:
+            raise ValueError(
+                f"kernel_mode must be one of {KERNEL_MODES}, got {kernel_mode!r}"
+            )
 
         if class_embed.ndim != 2:
             raise ValueError(
@@ -933,6 +957,8 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
         self.num_random_query = num_random_query
         self.share_random_queries = share_random_queries
         self.use_kernels = use_kernels
+        self.kernel_mode = kernel_mode
+        self.kernel_deterministic = bool(kernel_deterministic)
         self.chunk_size = chunk_size
 
         self.ffn = CrossSwiGLUOptimized(
@@ -1049,53 +1075,89 @@ class ClassEmbedClassifierHeadOptimized(nn.Module):
             [B, K + R] when use_random_query=True, where
             R = num_random_query.
         """
-        if q is None:
-            q = self.class_embed
+        q_ref = self.class_embed if q is None else q
 
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             x = x.float()
             x = self.in_drop(x)
 
-            q = q.to(device=x.device, dtype=torch.float32)
+            if can_use_fused_cross_swiglu_kernels(self, x, q_ref):
+                mode = getattr(self, "kernel_mode", "full")
+                deterministic = bool(getattr(self, "kernel_deterministic", False))
+
+                if mode == "full" and can_use_fused_query_prep_kernels(self, x, q):
+                    q_all = FusedQueryPrep.prepare(
+                        self,
+                        x.device,
+                        deterministic=deterministic,
+                    )
+                    return FusedCrossSwiGLU.logits(
+                        self.ffn,
+                        x,
+                        q_all,
+                        exact_rng=False,
+                        deterministic=deterministic,
+                    )
+
+                q_in = q_ref.to(device=x.device, dtype=torch.float32)
+
+                if self.use_query_noise and self.training:
+                    q_in = q_in + (
+                        torch.randn_like(q_in)
+                        * self.query_noise_strength
+                        * self.class_embed_stdev.to(
+                            device=x.device,
+                            dtype=torch.float32,
+                        ).view(*([1] * (q_in.ndim - 1)), -1)
+                    )
+
+                q_in = self.embed_norm(q_in)
+                q_in = self.embed_drop(q_in)
+
+                if self.use_random_query:
+                    # Project the images once for both sets of queries.
+                    q_in = torch.cat((q_in, self._make_random_queries(x)))
+                return FusedCrossSwiGLU.logits(
+                    self.ffn,
+                    x,
+                    q_in,
+                    exact_rng=(mode == "exact_rng"),
+                    deterministic=deterministic,
+                )
+
+            q_in = q_ref.to(device=x.device, dtype=torch.float32)
 
             if self.use_query_noise and self.training:
-                q = q + (
-                    torch.randn_like(q)
+                q_in = q_in + (
+                    torch.randn_like(q_in)
                     * self.query_noise_strength
                     * self.class_embed_stdev.to(
                         device=x.device,
                         dtype=torch.float32,
-                    ).view(*([1] * (q.ndim - 1)), -1)
+                    ).view(*([1] * (q_in.ndim - 1)), -1)
                 )
 
-            q = self.embed_norm(q)
-            q = self.embed_drop(q)
+            q_in = self.embed_norm(q_in)
+            q_in = self.embed_drop(q_in)
 
-            if can_use_fused_cross_swiglu_kernels(self, x, q):
-                if self.use_random_query:
-                    # Project the images once for both sets of queries.
-                    q = torch.cat((q, self._make_random_queries(x)))
-                return FusedCrossSwiGLU.logits(self.ffn, x, q)
-            
-            else:
-                logits = self.ffn.forward_logits(
+            logits = self.ffn.forward_logits(
+                x,
+                q_in,
+                chunk_size=self.chunk_size,
+            )
+
+            if self.use_random_query and self.training:
+                random_q = self._make_random_queries(x)
+
+                random_logits = self.ffn.forward_logits(
                     x,
-                    q,
+                    random_q,
                     chunk_size=self.chunk_size,
                 )
 
-                if self.use_random_query and self.training:
-                    random_q = self._make_random_queries(x)
+                logits = torch.cat([logits, random_logits], dim=1)
 
-                    random_logits = self.ffn.forward_logits(
-                        x,
-                        random_q,
-                        chunk_size=self.chunk_size,
-                    )
-
-                    logits = torch.cat([logits, random_logits], dim=1)
-
-                return logits
+            return logits
 
 def stepAtThreshold(x, threshold, k=5, base=10):
     return 1 / (1 + torch.pow(base, (0 - k) * (x - threshold)))
