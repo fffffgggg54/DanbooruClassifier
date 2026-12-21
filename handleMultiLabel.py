@@ -1546,16 +1546,22 @@ class DistributionTracker(nn.Module):
     With opt_dist=True, the running means and variances carry gradients for
     the latest batch only. grad_mask selects which classes can receive those
     gradients. Use the same auxiliary loss on every DDP rank.
+
+    With sync_every_step=False (and opt_dist=False), each rank accumulates
+    local batch statistics without per-step collectives and merges them across
+    ranks when sync() is called.
     """
     def __init__(self, num_features: int = 1, eps: float = 1e-8, *, opt_dist: bool = False,
-                 grad_mask: Optional[Tensor] = None):
+                 grad_mask: Optional[Tensor] = None, sync_every_step: bool = True):
         super().__init__()
         self.eps = eps
         self.opt_dist = opt_dist
+        self.sync_every_step = sync_every_step or opt_dist
         if grad_mask is not None and (grad_mask.dtype != torch.bool or grad_mask.shape != (num_features,)):
             raise ValueError("grad_mask must have one boolean per class")
         self.register_buffer("grad_mask", grad_mask, persistent=False)
         self._current_pos = self._current_neg = None
+        self._has_unsynced = False
 
         self.register_buffer('_pos_count', torch.zeros(num_features))
         self.register_buffer('_pos_mean', torch.zeros(num_features))
@@ -1564,6 +1570,14 @@ class DistributionTracker(nn.Module):
         self.register_buffer('_neg_count', torch.zeros(num_features))
         self.register_buffer('_neg_mean', torch.zeros(num_features))
         self.register_buffer('_neg_m2', torch.zeros(num_features))
+
+        self.register_buffer('_local_pos_count', torch.zeros(num_features), persistent=False)
+        self.register_buffer('_local_pos_mean', torch.zeros(num_features), persistent=False)
+        self.register_buffer('_local_pos_m2', torch.zeros(num_features), persistent=False)
+
+        self.register_buffer('_local_neg_count', torch.zeros(num_features), persistent=False)
+        self.register_buffer('_local_neg_mean', torch.zeros(num_features), persistent=False)
+        self.register_buffer('_local_neg_m2', torch.zeros(num_features), persistent=False)
 
     @staticmethod
     def _batch_stats(logits, mask):
@@ -1622,46 +1636,109 @@ class DistributionTracker(nn.Module):
 
         pos = self._batch_stats(logits, labels)
         neg = self._batch_stats(logits, 1 - labels)
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
+        is_dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        if is_dist and not self.sync_every_step:
+            self._update_buffers((self._local_pos_count, self._local_pos_mean, self._local_pos_m2), pos)
+            self._update_buffers((self._local_neg_count, self._local_neg_mean, self._local_neg_m2), neg)
+            self._has_unsynced = True
+            return
+
+        if is_dist:
             pos, neg = self._gather_stats(pos, neg)
 
         # Keep the current graph separate from the history used by the next call.
         self._current_pos = self._update_buffers((self._pos_count, self._pos_mean, self._pos_m2), pos)
         self._current_neg = self._update_buffers((self._neg_count, self._neg_mean, self._neg_m2), neg)
 
-    @property
-    def pos_mean(self):
-        return self._pos_mean if self._current_pos is None else self._current_pos[0]
+    @torch.no_grad()
+    def sync(self):
+        """Merge accumulated local rank statistics into the global buffers."""
+        if not self._has_unsynced:
+            return
+        pos = (self._local_pos_count, self._local_pos_mean, self._local_pos_m2)
+        neg = (self._local_neg_count, self._local_neg_mean, self._local_neg_m2)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            pos, neg = self._gather_stats(pos, neg)
+        self._update_buffers((self._pos_count, self._pos_mean, self._pos_m2), pos)
+        self._update_buffers((self._neg_count, self._neg_mean, self._neg_m2), neg)
+        for buf in (
+            self._local_pos_count, self._local_pos_mean, self._local_pos_m2,
+            self._local_neg_count, self._local_neg_mean, self._local_neg_m2,
+        ):
+            buf.zero_()
+        self._has_unsynced = False
+
+    def _effective_stats(self, synced, local):
+        counts, means, m2s = (torch.stack(pair) for pair in zip(synced, local))
+        return self._combine_stats(counts, means, m2s)
 
     @property
-    def pos_count(self): return self._pos_count
+    def pos_mean(self):
+        if self._current_pos is not None:
+            return self._current_pos[0]
+        if self._has_unsynced:
+            return self._effective_stats(
+                (self._pos_count, self._pos_mean, self._pos_m2),
+                (self._local_pos_count, self._local_pos_mean, self._local_pos_m2),
+            )[1]
+        return self._pos_mean
+
+    @property
+    def pos_count(self):
+        return self._pos_count + self._local_pos_count if self._has_unsynced else self._pos_count
 
     @property
     def pos_var(self):
-        m2 = self._pos_m2 if self._current_pos is None else self._current_pos[1]
-        return (m2 / (self._pos_count - 1).clamp_min(1)).clamp_min(self.eps)
+        if self._current_pos is not None:
+            count, m2 = self._pos_count, self._current_pos[1]
+        elif self._has_unsynced:
+            count, _, m2 = self._effective_stats(
+                (self._pos_count, self._pos_mean, self._pos_m2),
+                (self._local_pos_count, self._local_pos_mean, self._local_pos_m2),
+            )
+        else:
+            count, m2 = self._pos_count, self._pos_m2
+        return (m2 / (count - 1).clamp_min(1)).clamp_min(self.eps)
 
     @property
     def pos_std(self): return torch.sqrt(self.pos_var)
 
     @property
     def neg_mean(self):
-        return self._neg_mean if self._current_neg is None else self._current_neg[0]
+        if self._current_neg is not None:
+            return self._current_neg[0]
+        if self._has_unsynced:
+            return self._effective_stats(
+                (self._neg_count, self._neg_mean, self._neg_m2),
+                (self._local_neg_count, self._local_neg_mean, self._local_neg_m2),
+            )[1]
+        return self._neg_mean
 
     @property
-    def neg_count(self): return self._neg_count
+    def neg_count(self):
+        return self._neg_count + self._local_neg_count if self._has_unsynced else self._neg_count
 
     @property
     def neg_var(self):
-        m2 = self._neg_m2 if self._current_neg is None else self._current_neg[1]
-        return (m2 / (self._neg_count - 1).clamp_min(1)).clamp_min(self.eps)
+        if self._current_neg is not None:
+            count, m2 = self._neg_count, self._current_neg[1]
+        elif self._has_unsynced:
+            count, _, m2 = self._effective_stats(
+                (self._neg_count, self._neg_mean, self._neg_m2),
+                (self._local_neg_count, self._local_neg_mean, self._local_neg_m2),
+            )
+        else:
+            count, m2 = self._neg_count, self._neg_m2
+        return (m2 / (count - 1).clamp_min(1)).clamp_min(self.eps)
 
     @property
     def neg_std(self): return torch.sqrt(self.neg_var)
 
     @property
     def log_odds(self):
-        p_pos = (self._pos_count + self.eps) / (self._pos_count + self._neg_count + self.eps)
+        pos_count = self.pos_count
+        neg_count = self.neg_count
+        p_pos = (pos_count + self.eps) / (pos_count + neg_count + self.eps)
         p_pos = p_pos.clamp(min=self.eps, max=1 - self.eps)
         return torch.special.logit(p_pos)
 class DistributionTrackerOld(nn.Module):
@@ -2593,18 +2670,43 @@ def add_weight_decay(model, weight_decay=1e-4, skip_list=()):
 # use our own soft CM calculation, do gate if we want hard metrics
 def getSoftCM(preds, targs):
     targs = targs.to(dtype=preds.dtype)
-    targs_inv = 1 - targs
+    tp = (targs * preds).sum(dim=0)
+    pred_sum = preds.sum(dim=0)
+    targ_sum = targs.sum(dim=0)
+    fn = targ_sum - tp
+    fp = pred_sum - tp
+    tn = preds.size(0) - targ_sum - fp
+    return tp, fp, tn, fn
 
-    P = targs * preds
-    N = targs_inv * preds
 
-    # [K]
-    TP = P.sum(dim=0)
-    FN = (targs - P).sum(dim=0)
-    FP = N.sum(dim=0)
-    TN = (targs_inv - N).sum(dim=0)
+class ConfusionMatrixMetricTracker(nn.Module):
+    """Accumulate one shared soft confusion matrix (TP, FP, TN, FN) for all metrics."""
 
-    return TP, FP, TN, FN
+    def __init__(self, num_labels: int, metrics=None, eps: float = 1e-12):
+        super().__init__()
+        self.metrics = list(metrics_to_track if metrics is None else metrics)
+        self.eps = eps
+        self.register_buffer("cm", torch.zeros(4, num_labels))
+
+    @torch.no_grad()
+    def update(self, preds: Tensor, target: Tensor):
+        tp, fp, tn, fn = getSoftCM(preds, target)
+        self.cm[0].add_(tp)
+        self.cm[1].add_(fp)
+        self.cm[2].add_(tn)
+        self.cm[3].add_(fn)
+
+    @torch.no_grad()
+    def compute(self):
+        cm = self.cm
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            cm = cm.clone()
+            torch.distributed.all_reduce(cm, op=torch.distributed.ReduceOp.SUM)
+        tp, fp, tn, fn = cm.unbind(0)
+        return {metric.__name__: metric(tp, fn, fp, tn, self.eps) for metric in self.metrics}
+
+    def reset(self):
+        self.cm.zero_()
 
 # torchmetrics multilabel metrics
 from torchmetrics import Metric

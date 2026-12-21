@@ -1546,7 +1546,6 @@ def trainCycle(image_datasets, model):
     startTime = time.time()
     cycleTime = time.time()
     stepsPerPrintout = FLAGS['stepsPerPrintout']
-    torch.backends.cudnn.benchmark = False
     
     epoch = FLAGS['resume_epoch']
     
@@ -1589,16 +1588,23 @@ def trainCycle(image_datasets, model):
             #cm_tracker = MLCSL.MetricTracker()
             dist_tracker = MLCSL.DistributionTracker(
                 num_features=len(classes), opt_dist=FLAGS.get('opt_dist', False),
-                grad_mask=inv_mask if FLAGS['use_tag_kfold'] else None
+                grad_mask=inv_mask if FLAGS['use_tag_kfold'] else None,
+                sync_every_step=FLAGS.get('opt_dist', False),
             ).to(device)
 
             #if FLAGS['use_tag_kfold']:
             #    cm_tracker_holdout = MLCSL.MetricTracker()
 
-            metrics_to_track = {metric.__name__: MLCSL.ConfusionMatrixBasedMetric(num_labels=len(classes), metric = metric) for metric in MLCSL.metrics_to_track}
             metric_names = [metric.__name__ for metric in MLCSL.metrics_to_track]
-            # Create the MetricCollection
-            metric_tracker = MetricCollection(metrics_to_track).to(device)
+            metric_tracker = MLCSL.ConfusionMatrixMetricTracker(
+                num_labels=len(classes), metrics=MLCSL.metrics_to_track
+            ).to(device)
+            sync_boundary_per_step = (
+                FLAGS['use_ddp']
+                and phase == 'train'
+                and FLAGS['logit_offset']
+                and FLAGS['logit_offset_source'] != 'dist'
+            )
 
             #try:
             if phase == 'train':
@@ -1754,8 +1760,8 @@ def trainCycle(image_datasets, model):
                                 )
                                 if(firstLoop): print("got boundary update")
                                 
-                                # allreduce boundary during boundary optimizer updates
-                                if FLAGS['use_ddp'] and (i+1) % FLAGS['gradient_accumulation_iterations'] == 0:
+                                # allreduce boundary per step only when consumed by logit_offset; otherwise synced at phase end
+                                if sync_boundary_per_step and (i+1) % FLAGS['gradient_accumulation_iterations'] == 0:
                                     with torch.no_grad():
                                         torch.distributed.all_reduce(boundaryCalculator.thresholdPerClass, op = torch.distributed.ReduceOp.AVG)
                                 #offset = torch.Tensor([0.5]).to(device) if boundaryCalculator.needs_init else boundaryCalculator.thresholdPerClass.detach()
@@ -1812,6 +1818,8 @@ def trainCycle(image_datasets, model):
                             dist_tracker(outputs[:-1], tagsModified[:-1])
                         else:
                             dist_tracker(outputs, tagsModified)
+                        if phase == 'train' and i == 0:
+                            dist_tracker.sync()
                         if(firstLoop): print("got dist tracker update")
                         
                         # loss weighing
@@ -1823,7 +1831,6 @@ def trainCycle(image_datasets, model):
                                 step_opt=((i+1) % FLAGS['gradient_accumulation_iterations'] == 0))
                                 
                             if((FLAGS['use_ddp'] == True) and ((i+1) % FLAGS['gradient_accumulation_iterations'] == 0)):
-                                torch.cuda.synchronize()
                                 with torch.no_grad():
                                     torch.distributed.all_reduce(criterion.weight_per_class, op = torch.distributed.ReduceOp.AVG)
                                     
@@ -1923,7 +1930,6 @@ def trainCycle(image_datasets, model):
                             with model.no_sync() if not need_ddp_sync else contextlib.nullcontext():
                                 loss_for_backward.backward()
                             if((i+1) % FLAGS['gradient_accumulation_iterations'] == 0):
-                                torch.cuda.synchronize()
                                 nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, norm_type=2)
                                 optimizer.step()
                                 optimizer.zero_grad(set_to_none=True)
@@ -1960,13 +1966,14 @@ def trainCycle(image_datasets, model):
                 #print(device)
                 if i % stepsPerPrintout == 0:
                     torch.cuda.synchronize()
+                    dist_tracker.sync()
                     full_metrics = metric_tracker.compute()
                     # macro average
                     if FLAGS['use_tag_kfold']:
-                        multiAccuracy = torch.tensor([full_metrics[name][train_indices].mean() for name in metric_names])
-                        multiAccuracyHoldout = torch.tensor([full_metrics[name][mask].mean() for name in metric_names])
+                        multiAccuracy = torch.stack([full_metrics[name][train_indices].mean() for name in metric_names]).cpu()
+                        multiAccuracyHoldout = torch.stack([full_metrics[name][mask].mean() for name in metric_names]).cpu()
                     else:
-                        multiAccuracy = torch.tensor([full_metrics[name].mean() for name in metric_names])
+                        multiAccuracy = torch.stack([full_metrics[name].mean() for name in metric_names]).cpu()
                     
                     if(firstLoop): print("got printout sync")
 
@@ -2058,6 +2065,17 @@ def trainCycle(image_datasets, model):
                 
                 #torch.distributed.all_reduce(criterion.gamma_neg_per_class, op = torch.distributed.ReduceOp.AVG)
             '''
+
+            dist_tracker.sync()
+            if (
+                FLAGS['use_ddp']
+                and phase == 'train'
+                and FLAGS['dataset'] != 'imagenet'
+                and not sync_boundary_per_step
+                and boundaryCalculator.thresholdPerClass is not None
+            ):
+                with torch.no_grad():
+                    torch.distributed.all_reduce(boundaryCalculator.thresholdPerClass, op=torch.distributed.ReduceOp.AVG)
 
             full_metrics = metric_tracker.compute()
             full_metrics = torch.column_stack([full_metrics[name] for name in metric_names])
